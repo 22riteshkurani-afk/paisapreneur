@@ -12,29 +12,69 @@ env:
   ACR_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
 
 jobs:
+  test:
+    name: Validate dependencies and run backend tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt pytest
+
+      - name: Check dependency compatibility
+        run: pip check
+
+      - name: Run backend tests
+        run: |
+          JWT_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+          pytest -q
+
   build-and-push:
     name: Build and push Docker image
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Validate required Azure and ACR secrets
+        env:
+          AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
+          ACR_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          missing=0
+          for var in AZURE_CREDENTIALS ACR_LOGIN_SERVER ACR_USERNAME ACR_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required repository secret: $var"
+              missing=1
+            fi
+          done
+          exit "$missing"
 
       - name: Login to Azure
-        uses: azure/login@v1
+        uses: azure/login@v3
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
       - name: Log in to Azure Container Registry
-        uses: docker/login-action@v5
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.ACR_LOGIN_SERVER }}
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
@@ -46,10 +86,16 @@ jobs:
       - name: Confirm image URI
         run: |
           echo "Docker image pushed to: ${{ env.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}"
-          echo "If you want, configure Azure Foundry to deploy this image from ACR using the image URI above."
+          echo "Configure Azure Foundry to deploy this image from ACR using the image URI above."
 
       - name: Optional Azure Foundry deployment notice
-        if: ${{ secrets.FOUNDRY_WORKSPACE_ID && secrets.FOUNDRY_ENVIRONMENT_ID }}
+        env:
+          FOUNDRY_WORKSPACE_ID: ${{ secrets.FOUNDRY_WORKSPACE_ID }}
+          FOUNDRY_ENVIRONMENT_ID: ${{ secrets.FOUNDRY_ENVIRONMENT_ID }}
         run: |
-          echo "Foundry deployment settings are available via secrets."
-          echo "Use the pushed image URI in your Azure Foundry app/runtime configuration."
+          if [ -n "$FOUNDRY_WORKSPACE_ID" ] && [ -n "$FOUNDRY_ENVIRONMENT_ID" ]; then
+            echo "Foundry deployment settings are configured via repository secrets."
+            echo "Use the pushed image URI in your Azure Foundry app/runtime configuration."
+          else
+            echo "Optional Foundry workspace secrets are not set; skipping Foundry notice."
+          fi

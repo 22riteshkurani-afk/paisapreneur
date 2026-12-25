@@ -142,19 +142,33 @@ def authenticate_email_user(email: str, password: str):
         return None
 
 
-def save_user_module_data(user_id: int, module_name: str, payload: dict, record_key: str | None = None):
+def parse_user_id(identity) -> int | None:
+    """Safely convert a JWT identity claim to an integer user ID."""
+    if identity is None or isinstance(identity, bool):
+        return None
+    try:
+        return int(identity)
+    except (TypeError, ValueError):
+        return None
+
+
+def save_user_module_data(user_id: int | str, module_name: str, payload: dict, record_key: str | None = None):
+    parsed_user_id = parse_user_id(user_id)
+    if parsed_user_id is None:
+        raise ValueError("Invalid user ID")
     safe_payload = json.dumps(payload or {}, default=str)
     with session_scope() as session:
         existing = None
         if record_key:
-            existing = session.query(UserModuleData).filter_by(user_id=user_id, module_name=module_name, record_key=record_key).first()
+            existing = session.query(UserModuleData).filter_by(user_id=parsed_user_id, module_name=module_name, record_key=record_key).first()
         if existing:
             existing.payload = safe_payload
             existing.updated_at = datetime.utcnow()
+            session.flush()
             return existing.to_dict()
 
         entry = UserModuleData(
-            user_id=user_id,
+            user_id=parsed_user_id,
             module_name=module_name,
             record_key=record_key,
             payload=safe_payload,
@@ -164,9 +178,12 @@ def save_user_module_data(user_id: int, module_name: str, payload: dict, record_
         return entry.to_dict()
 
 
-def get_user_module_data(user_id: int, module_name: str, record_key: str | None = None):
+def get_user_module_data(user_id: int | str, module_name: str, record_key: str | None = None):
+    parsed_user_id = parse_user_id(user_id)
+    if parsed_user_id is None:
+        return []
     with session_scope() as session:
-        query = session.query(UserModuleData).filter_by(user_id=user_id, module_name=module_name)
+        query = session.query(UserModuleData).filter_by(user_id=parsed_user_id, module_name=module_name)
         if record_key:
             query = query.filter_by(record_key=record_key)
         items = query.order_by(UserModuleData.updated_at.desc()).all()
@@ -202,8 +219,8 @@ def get_current_user():
     Returns:
         User object or None
     """
-    user_id = get_jwt_identity()
-    if not user_id:
+    user_id = parse_user_id(get_jwt_identity())
+    if user_id is None:
         return None
     
     with session_scope() as session:

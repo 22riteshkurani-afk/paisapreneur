@@ -13,6 +13,7 @@ from backend.auth.utils import (
     authenticate_email_user,
     generate_tokens,
     get_current_user,
+    parse_user_id,
 )
 from backend.models import User
 from backend.database import session_scope
@@ -112,7 +113,9 @@ def refresh_token():
         - user: User info
     """
     try:
-        user_id = get_jwt_identity()
+        user_id = parse_user_id(get_jwt_identity())
+        if user_id is None:
+            return jsonify({"error": "Invalid token identity"}), 401
         
         # Generate new access token
         access_token, _ = generate_tokens(user_id)
@@ -145,7 +148,9 @@ def get_me():
         - user: Current user info
     """
     try:
-        user_id = get_jwt_identity()
+        user_id = parse_user_id(get_jwt_identity())
+        if user_id is None:
+            return jsonify({"error": "Invalid token identity"}), 401
         
         with session_scope() as session:
             user = session.query(User).filter_by(id=user_id).first()
@@ -197,7 +202,9 @@ def get_onboarding_status():
         - user: User info
     """
     try:
-        user_id = get_jwt_identity()
+        user_id = parse_user_id(get_jwt_identity())
+        if user_id is None:
+            return jsonify({"error": "Invalid token identity"}), 401
         
         with session_scope() as session:
             user = session.query(User).filter_by(id=user_id).first()
@@ -227,7 +234,9 @@ def complete_onboarding():
         - user: Updated user info
     """
     try:
-        user_id = get_jwt_identity()
+        user_id = parse_user_id(get_jwt_identity())
+        if user_id is None:
+            return jsonify({"error": "Invalid token identity"}), 401
         
         with session_scope() as session:
             user = session.query(User).filter_by(id=user_id).first()

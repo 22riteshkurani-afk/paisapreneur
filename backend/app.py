@@ -1,5 +1,6 @@
 import json
 import os
+import secrets
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,7 +15,7 @@ from flask import Flask, jsonify, request, send_from_directory
 import requests
 from flask_cors import CORS
 from flask_talisman import Talisman
-from flask_jwt_extended import JWTManager, jwt_required, get_jwt_identity, decode_token
+from flask_jwt_extended import JWTManager, jwt_required, get_jwt_identity
 from backend.database import init_db, session_scope
 from backend.models import (
     BusinessIdea,
@@ -26,7 +27,7 @@ from backend.models import (
     Venture,
 )
 from backend.auth import auth_bp
-from backend.auth.utils import save_user_module_data, get_user_module_data
+from backend.auth.utils import save_user_module_data, get_user_module_data, parse_user_id
 from backend.services.production import RATE_LIMITERS, gemini_service, sanitize_text
 
 for env_path in (BASE_DIR / ".env", REPO_ROOT / ".env"):
@@ -87,14 +88,59 @@ else:
 # ============================================================================
 # JWT CONFIGURATION
 # ============================================================================
-app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY", "change-this-in-production")
-app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(minutes=15)
-app.config["JWT_REFRESH_TOKEN_EXPIRES"] = timedelta(days=7)
+def _load_jwt_secret() -> str:
+    configured = os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY")
+    if configured:
+        return configured
+    if os.getenv("FLASK_ENV") == "production":
+        raise RuntimeError("JWT_SECRET_KEY must be set in production")
+    return secrets.token_urlsafe(32)
+
+
+def _parse_ttl_seconds(env_name: str, default_seconds: int) -> timedelta:
+    raw = os.getenv(env_name)
+    if raw is None or not str(raw).strip():
+        return timedelta(seconds=default_seconds)
+    try:
+        seconds = int(str(raw).strip())
+        return timedelta(seconds=seconds) if seconds > 0 else timedelta(seconds=default_seconds)
+    except ValueError:
+        return timedelta(seconds=default_seconds)
+
+
+app.config["JWT_SECRET_KEY"] = _load_jwt_secret()
+app.config["JWT_ACCESS_TOKEN_EXPIRES"] = _parse_ttl_seconds("JWT_ACCESS_TOKEN_EXPIRES", 900)
+app.config["JWT_REFRESH_TOKEN_EXPIRES"] = _parse_ttl_seconds("JWT_REFRESH_TOKEN_EXPIRES", 604800)
 app.config["JWT_TOKEN_LOCATION"] = ["headers"]
 app.config["JWT_HEADER_NAME"] = "Authorization"
 app.config["JWT_HEADER_TYPE"] = "Bearer"
 
 jwt = JWTManager(app)
+
+
+@jwt.unauthorized_loader
+def _jwt_unauthorized(reason):
+    return jsonify({"error": reason or "Unauthorized - missing token"}), 401
+
+
+@jwt.invalid_token_loader
+def _jwt_invalid(reason):
+    return jsonify({"error": reason or "Unauthorized - invalid token"}), 401
+
+
+@jwt.expired_token_loader
+def _jwt_expired(jwt_header, jwt_payload):
+    return jsonify({"error": "Token has expired"}), 401
+
+
+@jwt.revoked_token_loader
+def _jwt_revoked(jwt_header, jwt_payload):
+    return jsonify({"error": "Token has been revoked"}), 401
+
+
+@jwt.needs_fresh_token_loader
+def _jwt_needs_fresh(jwt_header, jwt_payload):
+    return jsonify({"error": "Fresh token required"}), 401
 
 # ============================================================================
 # ERROR HANDLERS
@@ -357,16 +403,10 @@ def health():
 
 
 @app.route("/api/profile", methods=["GET", "PUT"])
+@jwt_required()
 def user_profile():
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return jsonify({"error": "Unauthorized"}), 401
-
-    try:
-        token = auth_header.split(" ", 1)[1].strip()
-        decoded = decode_token(token)
-        user_id = int(decoded["sub"])
-    except Exception:
+    user_id = parse_user_id(get_jwt_identity())
+    if user_id is None:
         return jsonify({"error": "Unauthorized"}), 401
 
     with session_scope() as session:
@@ -443,11 +483,13 @@ def resume_save():
 
 
 @app.route("/api/resume/<int:resume_id>/export/pdf", methods=["GET"])
+@jwt_required()
 def resume_export_pdf(resume_id):
     return jsonify({"ok": True})
 
 
 @app.route("/api/resume/<int:resume_id>/export/docx", methods=["GET"])
+@jwt_required()
 def resume_export_docx(resume_id):
     return jsonify({"ok": True})
 

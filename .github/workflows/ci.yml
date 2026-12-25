@@ -9,18 +9,25 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - run: pip install -r backend/requirements.txt pytest
-      - run: pytest -q
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt pytest
+      - name: Verify dependency compatibility
+        run: pip check
+      - name: Run backend tests
+        run: |
+          JWT_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+          pytest -q
 
   frontend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: '20'
-      - run: cd frontend && npm install && npm run build
+      - name: Install and build frontend
+        run: cd frontend && npm ci && npm run build

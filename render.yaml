@@ -6,4 +6,7 @@ services:
     dockerfilePath: Dockerfile
     envVars:
       - key: DATABASE_URL
-      - key: SECRET_KEY
+      - key: FLASK_ENV
+        value: production
+      - key: JWT_SECRET_KEY
+        generateValue: true

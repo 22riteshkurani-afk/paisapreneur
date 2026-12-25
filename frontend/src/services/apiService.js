@@ -7,7 +7,7 @@ const api = axios.create({
 
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem("access_token");
-  if (token) {
+  if (token && !config.headers.Authorization) {
     config.headers.Authorization = `Bearer ${token}`;
   }
   return config;
@@ -54,7 +54,14 @@ export const authApi = {
   login: (payload) => api.post("/api/auth/login", payload),
   register: (payload) => api.post("/api/auth/register", payload),
   me: () => api.get("/api/auth/me"),
-  refresh: () => api.post("/api/auth/refresh"),
+  refresh: () => {
+    const refreshToken = localStorage.getItem("refresh_token");
+    return api.post(
+      "/api/auth/refresh",
+      {},
+      refreshToken ? { headers: { Authorization: `Bearer ${refreshToken}` } } : undefined
+    );
+  },
   logout: () => api.post("/api/auth/logout"),
 };
 
