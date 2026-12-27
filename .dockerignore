@@ -1,13 +1,43 @@
+# Python and virtualenvs
 .venv/
 venv/
+ENV/
+env/
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local databases and secrets (never enter build context)
 *.sqlite3
 *.db
-.pytest_cache/
 .env
+.env.*
+**/.env
+**/.env.*
+*.env
+*.env.local
+!.env.example
+
+# Frontend artifacts
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+build/
+
+# Repository metadata and non-runtime directories
+.git/
+.github/
+.vscode/
 Dockerfile
 .dockerignore
-.git/
-test_output.txt
-test_output2.txt
-test_output3.txt
+old_fastapi/
+content-generator-agent/
+react-frontend/
+data/
+backend/tests/
+backend/debug_auth.py
+test_output*.txt
+*.md

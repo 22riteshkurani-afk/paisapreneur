@@ -1,49 +1,85 @@
 name: Azure Foundry Deployment
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+    inputs:
+      environment:
+        description: Target deployment environment
+        type: choice
+        required: true
+        default: staging
+        options:
+          - staging
+          - production
+      image_tag:
+        description: Optional custom image tag (defaults to full commit SHA)
+        type: string
+        required: false
+        default: ''
+      push_latest:
+        description: Also tag and push as :latest
+        type: boolean
+        required: false
+        default: false
+      confirm_production:
+        description: Required confirmation when deploying to production
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-foundry-deploy-${{ inputs.environment }}
+  cancel-in-progress: false
 
 env:
   IMAGE_NAME: paisapreneur
-  IMAGE_TAG: ${{ github.sha }}
-  ACR_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
 
 jobs:
-  test:
-    name: Validate dependencies and run backend tests
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.11'
-
-      - name: Install backend dependencies
-        run: pip install -r backend/requirements.txt pytest
-
-      - name: Check dependency compatibility
-        run: pip check
-
-      - name: Run backend tests
-        run: |
-          JWT_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')" \
-          pytest -q
+  ci-gate:
+    name: CI validation gate
+    uses: ./.github/workflows/ci.yml
 
   build-and-push:
-    name: Build and push Docker image
-    needs: test
+    name: Build and push Docker image (${{ inputs.environment }})
+    needs: ci-gate
     runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
     permissions:
       contents: read
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - name: Guard against accidental production deployment
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          CONFIRM_PRODUCTION: ${{ inputs.confirm_production }}
+        run: |
+          set -euo pipefail
+          if [ "$TARGET_ENV" = "production" ] && [ "$CONFIRM_PRODUCTION" != "true" ]; then
+            echo "::error::Production deployment blocked. Re-run with confirm_production checked to proceed."
+            exit 1
+          fi
+          echo "Deployment guard passed for environment: $TARGET_ENV"
+
+      - name: Resolve and validate image tag
+        id: tag
+        env:
+          CUSTOM_TAG: ${{ inputs.image_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CUSTOM_TAG" ]; then
+            if [[ ! "$CUSTOM_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+              echo "::error::Invalid image_tag format. Use alphanumeric characters, '_', '.', or '-' (max 128 chars)."
+              exit 1
+            fi
+            EFFECTIVE_TAG="$CUSTOM_TAG"
+          else
+            EFFECTIVE_TAG="$COMMIT_SHA"
+          fi
+          echo "value=$EFFECTIVE_TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved image tag: $EFFECTIVE_TAG"
 
       - name: Validate required Azure and ACR secrets
         env:
@@ -52,14 +88,68 @@ jobs:
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
+          set -euo pipefail
           missing=0
           for var in AZURE_CREDENTIALS ACR_LOGIN_SERVER ACR_USERNAME ACR_PASSWORD; do
-            if [ -z "${!var}" ]; then
-              echo "::error::Missing required repository secret: $var"
+            if [ -z "${!var-}" ]; then
+              echo "::error::Missing required GitHub secret: $var. Configure it in Repository or Environment Settings -> Secrets and variables -> Actions."
               missing=1
             fi
           done
-          exit "$missing"
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Deployment aborted because one or more required secrets are missing. See AZURE_DEPLOYMENT_SETUP.md."
+            exit 1
+          fi
+
+          python3 - << 'PY'
+          import json, os, re, sys
+
+          raw_creds = os.environ["AZURE_CREDENTIALS"]
+          try:
+              creds = json.loads(raw_creds)
+          except json.JSONDecodeError:
+              print("::error::AZURE_CREDENTIALS is not valid JSON. Expected output of 'az ad sp create-for-rbac --json-auth'.")
+              sys.exit(1)
+
+          if not isinstance(creds, dict):
+              print("::error::AZURE_CREDENTIALS must be a JSON object.")
+              sys.exit(1)
+
+          required_keys = ["clientId", "clientSecret", "subscriptionId", "tenantId"]
+          missing_keys = [k for k in required_keys if not creds.get(k)]
+          if missing_keys:
+              print(f"::error::AZURE_CREDENTIALS is missing required keys: {', '.join(missing_keys)}")
+              sys.exit(1)
+
+          acr_server = os.environ["ACR_LOGIN_SERVER"].strip()
+          if "://" in acr_server or "/" in acr_server or any(c.isspace() for c in acr_server):
+              print("::error::ACR_LOGIN_SERVER must be a hostname only (e.g., <registry>.azurecr.io), without protocol or path.")
+              sys.exit(1)
+          if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9.-]*\.azurecr\.(io|cn|us)$", acr_server):
+              print("::warning::ACR_LOGIN_SERVER does not match standard Azure Container Registry hostname (*.azurecr.io).")
+          print("Azure and ACR secret format validation passed (values not printed).")
+          PY
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Prepare Docker image tags
+        id: tags
+        env:
+          ACR_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
+          IMAGE_TAG: ${{ steps.tag.outputs.value }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
+        run: |
+          set -euo pipefail
+          IMAGE_REF="${ACR_LOGIN_SERVER}/${IMAGE_NAME}"
+          {
+            echo "list<<EOF"
+            echo "${IMAGE_REF}:${IMAGE_TAG}"
+            if [ "$PUSH_LATEST" = "true" ]; then
+              echo "${IMAGE_REF}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Login to Azure
         uses: azure/login@v3
@@ -69,33 +159,51 @@ jobs:
       - name: Log in to Azure Container Registry
         uses: docker/login-action@v4
         with:
-          registry: ${{ env.ACR_LOGIN_SERVER }}
+          registry: ${{ secrets.ACR_LOGIN_SERVER }}
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
+          logout: true
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
           push: true
-          tags: |
-            ${{ env.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
-            ${{ env.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:latest
+          tags: ${{ steps.tags.outputs.list }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Confirm image URI
-        run: |
-          echo "Docker image pushed to: ${{ env.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}"
-          echo "Configure Azure Foundry to deploy this image from ACR using the image URI above."
-
-      - name: Optional Azure Foundry deployment notice
+      - name: Write deployment summary
         env:
+          TARGET_ENV: ${{ inputs.environment }}
+          IMAGE_TAG: ${{ steps.tag.outputs.value }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
           FOUNDRY_WORKSPACE_ID: ${{ secrets.FOUNDRY_WORKSPACE_ID }}
           FOUNDRY_ENVIRONMENT_ID: ${{ secrets.FOUNDRY_ENVIRONMENT_ID }}
         run: |
-          if [ -n "$FOUNDRY_WORKSPACE_ID" ] && [ -n "$FOUNDRY_ENVIRONMENT_ID" ]; then
-            echo "Foundry deployment settings are configured via repository secrets."
-            echo "Use the pushed image URI in your Azure Foundry app/runtime configuration."
-          else
-            echo "Optional Foundry workspace secrets are not set; skipping Foundry notice."
+          set -euo pipefail
+          {
+            echo "## Azure Foundry Deployment Summary"
+            echo ""
+            echo "- **Environment:** \`${TARGET_ENV}\`"
+            echo "- **Image:** \`${IMAGE_NAME}:${IMAGE_TAG}\`"
+            echo "- **Digest:** \`${IMAGE_DIGEST}\`"
+            echo "- **Pushed \`:latest\`:** \`${PUSH_LATEST}\`"
+            echo "- **Commit:** \`${GITHUB_SHA}\`"
+            if [ -n "$FOUNDRY_WORKSPACE_ID" ] && [ -n "$FOUNDRY_ENVIRONMENT_ID" ]; then
+              echo "- **Azure Foundry:** Workspace and environment secrets are configured."
+            else
+              echo "- **Azure Foundry:** Optional workspace secrets not set; update Foundry runtime image manually."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up Azure CLI session
+        if: always()
+        run: |
+          if command -v az >/dev/null 2>&1; then
+            az logout >/dev/null 2>&1 || true
           fi

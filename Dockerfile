@@ -1,10 +1,11 @@
 # --- Frontend build stage ---
 FROM node:20-alpine AS frontend-builder
 WORKDIR /app/frontend
-COPY frontend/package.json frontend/package-lock.json* frontend/postcss.config.js frontend/tailwind.config.js frontend/vite.config.js ./
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/postcss.config.js frontend/tailwind.config.js frontend/vite.config.js frontend/index.html ./
 COPY frontend/src ./src
-COPY frontend/index.html ./
-RUN npm install && npm run build
+RUN npm run build
 
 # --- Backend runtime stage ---
 FROM python:3.11-slim
@@ -34,4 +35,8 @@ RUN adduser --disabled-password --gecos "" appuser \
 USER appuser
 
 EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; req = urllib.request.Request('http://127.0.0.1:8000/api/health', headers={'X-Forwarded-Proto': 'https'}); urllib.request.urlopen(req, timeout=4).read()" || exit 1
+
 CMD ["gunicorn", "backend.app:app", "--bind", "0.0.0.0:8000", "--workers", "4"]
